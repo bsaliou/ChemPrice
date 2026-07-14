@@ -10,167 +10,103 @@ from tqdm import tqdm
 ######################################################################
 
 
-# Collects molport ids from the given list smiles (we will use this ids to search)
-def molport_get_ids(instance, smiles_list):
-    # List to store t he IDs and SMILES
-    id_smiles_list = []
-
-    molport_username = instance.login['molport_username']
-    molport_password = instance.login['molport_password']
-    molport_api_key = instance.login['molport_api_key']
-        
-    for smiles in tqdm(smiles_list):
-        # Data to send to the Molport server
-        if molport_username != None:
-            payload = {
-                "User Name": molport_username,
-                "Authentication Code": molport_password,
-                "Structure": smiles,
-                "Search Type": 5, # Perfect research
-                "Maximum Search Time": 60000,
-                "Maximum Result Count": 1000,
-                "Chemical Similarity Index": 0.9
-            }
-
-        else:
-            payload = {
-                "API Key": molport_api_key,
-                "Structure": smiles,
-                "Search Type": 5, # Perfect research
-                "Maximum Search Time": 60000,
-                "Maximum Result Count": 1000,
-                "Chemical Similarity Index": 0.9
-            }
-
-        # Send the request to the Molport server
-        r = requests.post('https://api.molport.com/api/chemical-search/search', json=payload)
-
-        # Get the Python dictionary from the server response
-        response = r.json()
-
-        if response["Result"]["Status"] == 1:
-            molecules = response["Data"]["Molecules"]
-
-            # Iterate over the molecules and their information
-            for molecule in molecules:
-                molecule_id = molecule["Id"]
-                id_smiles_list.append((molecule_id, smiles))
-
-    df = pd.DataFrame(id_smiles_list, columns=["ID", "Input SMILES"])
-
-    return df
+# Molport's "unit" field encodes the pack size the price is quoted for, as a
+# combined "<amount> <unit>" string (e.g. "5 g", "25 g", "10 mL") -- it is not
+# a bare unit like other vendors return. "qty" is how many of that pack were
+# selected, so the amount actually priced is qty * pack size.
+def _parse_molport_pack_size(unit_string, qty):
+    match = re.search(r'([\d.]+)\s*([a-zA-Z]+)', str(unit_string))
+    if not match:
+        return "", ""
+    pack_size = float(match.group(1))
+    unit = match.group(2).lower()
+    qty = float(qty) if qty not in (None, "") else 1.0
+    return qty * pack_size, unit
 
 
-######################################################################
-######################################################################
-
-
-#cleans the purity text
-def process_purity(value):
-    if value == "('',)":
-        return ""
-    else:
-        return value.strip('\'(%\'),')
-
-# standardize the price and purity columns with chemspace data   
-def molport_standardize_columns(data):
-    
-    data = data.astype(str)
-    
-    # Apply the custom function to the 'Purity' column
-    data['Purity'] = data['Purity'].apply(process_purity)
-
-    # Create new columns Price_USD and Price_EUR with empty strings
-    data['Price_USD'] = ""
-
-    # Replace relevant values with corresponding prices
-    data.loc[data['Currency'] == 'USD', 'Price_USD'] = data.loc[data['Currency'] == 'USD', 'Price']
-
-    # Remove the Price and Currency columns
-    data.drop(['Price', 'Currency'], axis=1, inplace=True)
-    
-    return data
-
-
-######################################################################
-######################################################################
-
-
-# Collects prices for the given ids and coverts them into dataframe
-def molport_collect_prices(instance, molecule_ids):
+# Collects prices for the given SMILES from Molport's v1 list-searches API
+def molport_collect_prices(instance, smiles_list, amount=1, min_amount=None, measure="g", shipping_country="US",
+                            shipping_method="consolidated", match_types=None, selection_method="lowest price",
+                            poll_interval=2, poll_timeout=300):
     """
-    Collects price data for molecules from Molport API.
+    Collects price data for molecules from Molport's v1 REST API (POST /v1/list-searches).
+
+    Submits every SMILES in a single batched search; Molport itself selects offers
+    according to selection_method across its full supplier network, so no supplier
+    category is silently skipped the way the old "Screening Block Suppliers"-only
+    integration was.
 
     :param instance: The PriceCollector instance containing API credentials.
-    :param molecule_ids: DataFrame containing molecule IDs and SMILES.
+    :param smiles_list: list containing molecule SMILES.
+    :param min_amount: Minimum acceptable amount; defaults to ``amount`` (the API requires
+        this field even though its own OpenAPI spec documents it as optional).
     :type instance: PriceCollector
-    :type molecule_ids: pandas.DataFrame
+    :type smiles_list: list
     :return: DataFrame containing collected price data.
     :rtype: pandas.DataFrame
     """
-    all_molecules_data = []
+    columns = ["Source", "Input SMILES", "SMILES", "Supplier Name", "Purity", "Amount", "Measure", "Price_USD"]
 
-    molport_username = instance.login['molport_username']
-    molport_password = instance.login['molport_password']
-    molport_api_key = instance.login['molport_api_key']
+    if not smiles_list:
+        return pd.DataFrame([], columns=columns)
 
-    for _, row in tqdm(molecule_ids.iterrows(),total=len(molecule_ids)):
-        molecule_id = row['ID']
-        smiles = row['Input SMILES']
+    if match_types is None:
+        match_types = ["exact"]
 
-        if molport_username != None:
-            # Molport API URL using the API key and molecule ID
-            url = f'https://api.molport.com/api/molecule/load?molecule={molecule_id}&username={molport_username}&authenticationcode={molport_password}'
-        else:
-            url = f'https://api.molport.com/api/molecule/load?molecule={molecule_id}&apikey={molport_api_key}'
+    if min_amount is None:
+        min_amount = amount
 
-        # Send the POST request to the Molport API
-        response = requests.post(url)
+    headers = {"X-API-Key": instance.login['molport_api_key']}
+    payload = {
+        "search_items_type": "smiles",
+        "search_items": smiles_list,
+        "amount": amount,
+        "min_amount": min_amount,
+        "measure": measure,
+        "shipping_country": shipping_country,
+        "shipping_method": shipping_method,
+        "match_types": match_types,
+        "selection_method": selection_method,
+    }
 
-        # Check the response status
-        if response.status_code == 200:
-            # The request was successful
-            data = response.json()
-            data['Data']['Molecule']['Input SMILES'] = smiles
-            all_molecules_data.append(data)
-        else:
-            # The request failed
-            print(f'Error in the request for molecule {molecule_id}: {response.status_code}')
+    response = requests.post('https://api.molport.com/v1/list-searches', json=payload, headers=headers)
+    if response.status_code not in (200, 201):
+        print(f'Error submitting Molport search: {response.status_code}')
+        return pd.DataFrame([], columns=columns)
 
+    search_key = response.json()["search_key"]
 
+    status_url = f'https://api.molport.com/v1/list-searches/status/{search_key}'
+    elapsed = 0
+    while elapsed < poll_timeout:
+        status = requests.get(status_url, headers=headers).json()
+        if status.get("processing_completed_at"):
+            break
+        time.sleep(poll_interval)
+        elapsed += poll_interval
+    else:
+        print(f'Molport search {search_key} timed out after {poll_timeout} seconds.')
+        return pd.DataFrame([], columns=columns)
+
+    results_response = requests.get(f'https://api.molport.com/v1/list-searches/{search_key}', headers=headers)
+    # "results" is nested under "request" in the live response, despite the
+    # published OpenAPI spec showing it as a top-level field.
+    results = results_response.json().get("request", {}).get("results", [])
+
+    # Unmatched SMILES come back as {"search_query": ..., "status": "not found"}
+    # with no price fields at all, rather than being omitted from the array.
     molport_data = []
-    
-    for data_ in all_molecules_data:
-            input_smiles = data_['Data']['Molecule']['Input SMILES']
-            smiles = data_['Data']['Molecule']['SMILES']
-            supplier_data = data_["Data"]["Molecule"]["Catalogues"]["Screening Block Suppliers"]
-
-            # Write each data row
-            for supplier in supplier_data:
-                supplier_name = supplier["Supplier Name"]
-                catalogues = supplier["Catalogues"]
-
-                for catalogue in catalogues:
-                    purity = catalogue.get("Purity", ""),
-
-                    last_update_date = catalogue.get("Last Update Date Exact", "")
-                    packings = catalogue["Available Packings"]
-
-                    for packing in packings:
-                        
-                        source = "Molport"
-                        amount = packing.get("Amount", "")
-                        measure = packing.get("Measure", "")
-                        price = packing.get("Price", "")
-                        currency = packing.get("Currency", "")
-                        
-                    molport_data.append((source, input_smiles, smiles, last_update_date, supplier_name, purity, price, amount, measure, currency))
+    for item in results:
+        if item.get("status") != "found":
+            continue
+        amount, unit = _parse_molport_pack_size(item.get("unit", ""), item.get("qty", ""))
+        molport_data.append((
+            "Molport", item.get("search_query", ""), item.get("smiles", ""), item.get("supplier_name", ""),
+            item.get("purity", ""), amount, unit, item.get("net_price", "")
+        ))
 
     # Create a DataFrame with collected data
-    df = pd.DataFrame(molport_data, columns=["Source", "Input SMILES", "SMILES", "Last Update Date Exact", "Supplier Name", "Purity", "Price", "Amount", "Measure", "Currency"])
-
-    # read the file again
-    df = molport_standardize_columns(df)
+    df = pd.DataFrame(molport_data, columns=columns)
 
     #remove if no price rows
     df = df.dropna(subset=["Price_USD"], how='all')
@@ -211,38 +147,47 @@ def chemspace_get_token(instance):
 
 
 # Collects prices for the given SMILES and coverts them into dataframe
-def chemspace_collect_prices(instance, smiles_list):
+def chemspace_collect_prices(instance, smiles_list, ship_to_country="US"):
     """
-    Collects price data for molecules from ChemSpace API.
+    Collects price data for molecules from ChemSpace's v4 API (POST /v4/search/exact).
 
     :param instance: The PriceCollector instance containing API credentials.
     :param smiles_list: list containing molecule SMILES.
+    :param ship_to_country: Destination country code; required by the v4 API (default "US").
     :type instance: PriceCollector
     :type smiles_list: list
     :return: DataFrame containing collected price data.
     :rtype: pandas.DataFrame
     """
+    columns = ["Source", "Input SMILES", "SMILES", "CAS", "Supplier Name", "Purity", "Amount", "Measure", "Price_USD"]
+
+    if not smiles_list:
+        return pd.DataFrame([], columns=columns)
 
     access_token = chemspace_get_token(instance)
-    url = "https://api.chem-space.com/v3/search/exact"
+    url = "https://api.chem-space.com/v4/search/exact"
     headers = {
-        "Accept": "application/json; version=3.1",
+        "Accept": "application/json; version=4.1",
         "Authorization": "Bearer " + access_token,
     }
     params = {
         "count": 3,
         "page": 1,
-        "categories": "CSCS,CSMB"
+        "categories": "CSMS,CSMB,CSCS,CSSB,CSSS,CSFS",
+        "shipToCountry": ship_to_country,
     }
 
     response_data = []
 
     for index, smiles in tqdm(enumerate(smiles_list),total=len(smiles_list)):
+        # v4 documents multipart/form-data as the only accepted body encoding;
+        # requests' `data=` sends application/x-www-form-urlencoded instead, so
+        # `files=` is used here to force the correct encoding.
         data = {
-            "SMILES": smiles
+            "SMILES": (None, smiles)
         }
 
-        response = requests.post(url, headers=headers, data=data, params=params)
+        response = requests.post(url, headers=headers, files=data, params=params)
 
         # Check if the request was successful (status code 200)
         if response.status_code == 200:
@@ -259,9 +204,13 @@ def chemspace_collect_prices(instance, smiles_list):
             print("Request failed with status code:", response.status_code)
             print("Response content:", response.text)
 
-        # Pause for 1.5 seconds between each request
-        if index < len(smiles_list) - 1:
-            time.sleep(1.5)
+        # ChemSpace reports the real remaining quota on every response; only wait
+        # once it's actually exhausted, rather than guessing a fixed delay.
+        remaining = response.headers.get("X-Rate-Limit-Remaining")
+        reset_seconds = response.headers.get("X-Rate-Limit-Reset")
+        if remaining is not None and reset_seconds is not None and int(remaining) <= 0 \
+                and index < len(smiles_list) - 1:
+            time.sleep(int(reset_seconds))
 
     chemspace_data = []
     
@@ -283,7 +232,7 @@ def chemspace_collect_prices(instance, smiles_list):
 
                     chemspace_data.append((source, input_smiles, smiles, cas, supplier_name, purity, amount, measure, price_usd))
                     
-    df = pd.DataFrame(chemspace_data, columns=["Source", "Input SMILES", "SMILES", "CAS", "Supplier Name", "Purity", "Amount", "Measure", "Price_USD"])
+    df = pd.DataFrame(chemspace_data, columns=columns)
     df = df.dropna(subset=["Price_USD"], how='all')
 
     return df
@@ -331,144 +280,74 @@ def mcule_get_ids(instance, smiles_list):
 
 
 
-# Function to build packages for multiple amounts
-def build_packages(instance, df):
-    
-    mcule_token = instance.login['mcule_api_key']
-    
-    if df.empty:
-        return
-    # Define the API URL
-    url = "https://mcule.com/api/v1/iquote-queries/"
-
-    # Headers for authorization
-    headers = {
-        "Authorization": "Token " + mcule_token,
-        "Content-Type": "application/json",
-        "Accept": "application/json, */*",
-        "Accept-Encoding": "gzip, deflate"
-    }
-
-    package_ids = []  # List to store package IDs
-
-    amount_list = ["1", "5", "10", "100", "1000", "10000", "100000", "1000000"]
-
-    for index,amount in tqdm(enumerate(amount_list),total=len(amount_list)):
-        # Request body in JSON format
-        data = {
-            "amount": amount,
-            "customer_first_name": "John",
-            "customer_last_name": "Doe",
-            "delivery_country": "US",
-            "mcule_ids": df["ID"].tolist(),
-            "min_amount": None
-        }
-
-        # Send the POST request
-        response = requests.post(url, json=data, headers=headers)
-
-        # Check the response
-        if response.status_code == 201:  # Status code 201 for Created
-            results = response.json()
-            package_id = results["id"]
-            package_ids.append(package_id)  # Add package ID to the list
-        else:
-            print("POST request failed for amount:", amount)
-            print("Response code:", response.status_code)
-            print(response.text)
-
-    return package_ids
-
-
-######################################################################
-######################################################################
-
-
-# Function to get quotes
-def get_quotes(token, quote):
-    for quote_data in quote.get('group', {}).get('quotes', []):
-        quote_id = quote_data['id']
-        headers = {
-            'Authorization': f'Token {token}',
-            'Content-Type': 'application/json',
-        }
-        url = f'https://mcule.com/api/v1/iquotes/{quote_id}/'
-        response = requests.get(url, headers=headers)
-        yield response.json()
-
-
-# Function to collect prices and data from MCule API
-def mcule_collect_prices(instance, package_ids):
+# Collects prices for the given MCule IDs from the Compound List Details API
+def mcule_collect_prices(instance, molecule_ids_df, price_amounts=(1, 10, 100, 500, 1000)):
     """
-    Collects price data for molecules from MCule API.
+    Collects price data for molecules from MCule's Compound List Details API
+    (POST /api/v1/compounds/).
+
+    price_amounts is technically optional at the API level, but omitting it
+    means the response has no best_prices at all (just structural/property
+    data) -- since this function's job is prices, it's always sent.
+
+    Batches requests at 50 IDs each (the limit once price_amounts is requested)
+    and self-throttles to stay under the endpoint's 5 requests/minute burst limit.
+    Sustained usage is capped at 200 requests/day by MCule; this is not tracked
+    across separate runs, so very large batches spread across many collect()
+    calls in one day could still exceed it.
 
     :param instance: The PriceCollector instance containing API credentials.
-    :param package_ids: list containing molecule package IDs.
+    :param molecule_ids_df: DataFrame containing MCule IDs and SMILES (see mcule_get_ids).
+    :param price_amounts: Amounts in mg to request prices for (max 5 values, each <= 1000).
     :type instance: PriceCollector
-    :type package_ids: list
+    :type molecule_ids_df: pandas.DataFrame
     :return: DataFrame containing collected price data.
     :rtype: pandas.DataFrame
     """
-    
-    token = instance.login['mcule_api_key']
-    
-    data = []
-    
-    if package_ids is None:
-        # Create a DataFrame with collected data
-        df = pd.DataFrame(data, columns=["Source", "ID", "Supplier Name", "SMILES", "Purity", "Price_USD", "Amount", "Measure"])
-        return df
+    columns = ["Source", "ID", "Supplier Name", "SMILES", "Purity", "Price_USD", "Amount", "Measure"]
 
-    # Define headers for authorization
+    if molecule_ids_df.empty:
+        return pd.DataFrame([], columns=columns)
+
+    token = instance.login['mcule_api_key']
     headers = {
-        'Authorization': f'Token {token}',
+        'Authorization': 'Token ' + token,
         'Content-Type': 'application/json',
     }
 
-    for index, package_id in tqdm(enumerate(package_ids),total=len(package_ids)):
+    ids = molecule_ids_df["ID"].tolist()
+    data = []
+    request_times = []
 
-        # Construct the URL for the specific quote request
-        url = f'https://mcule.com/api/v1/iquote-queries/{package_id}/'
+    for i in tqdm(range(0, len(ids), 50)):
+        batch = ids[i:i + 50]
 
-        # Function to check the status of the quote request
-        def check_status():
-            response_package = requests.get(url, headers=headers).json()
-            status = response_package['state']
-            if status == 40:
-                return None
-            elif status == 30 and response_package['group']:
-                return response_package
-            elif status == 30 and not response_package['group']:
-                return None
-            else:
-                return 1
+        # Stay under the 5 requests/minute burst limit: drop timestamps
+        # older than 60s, and if 5 remain, wait for the oldest to age out.
+        now = time.time()
+        request_times = [t for t in request_times if now - t < 60]
+        if len(request_times) >= 5:
+            time.sleep(60 - (now - request_times[0]))
+        request_times.append(time.time())
 
-        response_package = check_status()
-        while response_package == 1:
-            time.sleep(0.5)
-            response_package = check_status()
+        payload = {
+            "mcule_ids": batch,
+            "price_amounts": list(price_amounts),
+        }
+        response = requests.post('https://mcule.com/api/v1/compounds/', headers=headers, json=payload)
 
-        if response_package is None:
+        if response.status_code != 200:
+            print(f'Error in the request for MCule batch starting at {i}: {response.status_code}')
             continue
 
-        for quote in get_quotes(token, response_package):
-            # Extract values from each product item in the quote
-            product_items = quote.get('items', [])
+        for compound in response.json().get("results", []):
+            mcule_id = compound.get("mcule_id")
+            smiles = compound.get("smiles")
+            for price in compound.get("best_prices", []):
+                data.append(("MCule", mcule_id, "", smiles, price.get("purity", ""),
+                             price.get("price", ""), price.get("amount", ""), price.get("unit", "")))
 
-            for item in product_items:
-                source = "MCule"
-                mcule_id = item.get('structure_origin_mcule_id')
-                product_supplier_name = item.get('product_supplier_name')
-                smiles = item.get('product_smiles')
-                purity = item.get('product_purity')
-                price = item.get('product_price')
-                amount = item.get('amount')
-                measure = "mg"
-                data.append((source, mcule_id, product_supplier_name, smiles, purity, price, amount, measure))
-
-    # Create a DataFrame with collected data
-    df = pd.DataFrame(data, columns=["Source", "ID", "Supplier Name", "SMILES", "Purity", "Price_USD", "Amount", "Measure"])
-
+    df = pd.DataFrame(data, columns=columns)
     return df
 
 # Merges two dataframes
@@ -562,7 +441,7 @@ def extract_unit_bulk(unit_string):
     parts = re.search(r'(\d+)x(\d+)(\D+)', unit_string)
     if parts:
         bulk = int(parts.group(1)) * int(parts.group(2))
-        unit = parts.group(3).lower()
+        unit = parts.group(3).strip().lower()
         return bulk, unit
     else:
         bulk = re.search(r'\d+', unit_string)
@@ -576,6 +455,8 @@ def extract_unit_bulk(unit_string):
             unit = unit.group().lower()
         else:
             return None, None
+
+        return bulk, unit
 
 #Convert all prices into USD/g or USD/mol or USD/l
 def standardize_prices(row):
@@ -602,12 +483,15 @@ def add_standardized_columns(df):
         df['USD/l'] = ''
         return df
 
-    df['Measure'] = df['Measure'].astype(str)
+    # Some APIs (e.g. Molport) return unit strings with stray whitespace
+    # (e.g. " g" instead of "g"), which breaks exact-match lookups below.
+    df['Measure'] = df['Measure'].astype(str).str.strip()
 
-    # Apply the function to create new columns
-    df['USD/g'] = df.apply(lambda row: standardize_prices(row) if row['Measure'] in ['g', 'mg', 'kg', 'microg', 'ug' ] or re.match(r'\d+x\d+g', row['Measure']) else None, axis=1)
-    df['USD/mol'] = df.apply(lambda row: standardize_prices(row) if row['Measure'] in ['mol', 'micromol', 'mmol', 'kmol', 'umol'] else None, axis=1)
-    df['USD/l'] = df.apply(lambda row: standardize_prices(row) if (row['Measure'] in ['ml', 'microl', 'l', 'mL', 'kl', 'ul']) or re.match(r'\d+x\d+mL', row['Measure']) else None, axis=1)
+    # Apply the function to create new columns. pd.to_numeric coerces the result to a
+    # proper float64/NaN column.
+    df['USD/g'] = pd.to_numeric(df.apply(lambda row: standardize_prices(row) if row['Measure'] in ['g', 'mg', 'kg', 'microg', 'ug' ] or re.match(r'\d+x\d+g', row['Measure']) else None, axis=1), errors='coerce')
+    df['USD/mol'] = pd.to_numeric(df.apply(lambda row: standardize_prices(row) if row['Measure'] in ['mol', 'micromol', 'mmol', 'kmol', 'umol'] else None, axis=1), errors='coerce')
+    df['USD/l'] = pd.to_numeric(df.apply(lambda row: standardize_prices(row) if (row['Measure'] in ['ml', 'microl', 'l', 'mL', 'kl', 'ul']) or re.match(r'\d+x\d+mL', row['Measure']) else None, axis=1), errors='coerce')
 
     # Sort and Save the dataframe with the additional columns to a new CSV file
     df = df.sort_values(by=['Input SMILES', 'USD/g', 'USD/mol', 'USD/l'])
@@ -624,10 +508,10 @@ def filter_csv_by_min_price(df):
     # Remove rows where neither of the two values (USD/g and USD/mol) is present
     df = df.dropna(subset=["USD/g", "USD/mol", "USD/l"], how='all')
 
-    # Filter the rows from the initial dataframe, keeping only those corresponding to the smallest value of "Price_USD"
-    filtered_df_g = df[df.groupby("Input SMILES")["USD/g"].transform(min) == df["USD/g"]]
-    filtered_df_mol = df[df.groupby("Input SMILES")["USD/mol"].transform(min) == df["USD/mol"]]
-    filtered_df_l = df[df.groupby("Input SMILES")["USD/l"].transform(min) == df["USD/l"]]
+    # Filter the rows from the initial dataframe, keeping only those corresponding to the smallest value of "Price_USD".
+    filtered_df_g = df[df.groupby("Input SMILES")["USD/g"].transform('min') == df["USD/g"]]
+    filtered_df_mol = df[df.groupby("Input SMILES")["USD/mol"].transform('min') == df["USD/mol"]]
+    filtered_df_l = df[df.groupby("Input SMILES")["USD/l"].transform('min') == df["USD/l"]]
 
     # If multiple rows have the same price, keep the first one
     filtered_df_g = filtered_df_g.sample(frac=1).groupby("Input SMILES", as_index=False).first()
@@ -646,40 +530,38 @@ def filter_csv_by_min_price(df):
 ######################################################################
 
 
-def collect_vendors(instance, smiles_list, progress_output=None, ChemSpace=True, Molport=True, MCule=True):
-    
+def collect_vendors(instance, smiles_list, progress_output=None, ChemSpace=True, Molport=True, MCule=True,
+                     shipping_country="US", molport_amount=1, molport_measure="g",
+                     molport_shipping_method="consolidated", molport_match_types=None,
+                     molport_selection_method="lowest price"):
+
     time_start  = time.perf_counter()
-    
+
     nb_integrator = sum([ChemSpace, Molport, MCule])
     progress = 0
-    
+
     # List of selected suppliers
     selected_providers = []
 
     if Molport:
-        # Get the molecule IDs and print count MolPort
-        print(f"Collecting ID's for given {len(smiles_list)} SMILES from MolPort...")
-        df_molecule_ids = molport_get_ids(instance, smiles_list)
-        smiles_exists = df_molecule_ids['Input SMILES'].nunique()
-        print(f"Total: {smiles_exists} molecules and {len(df_molecule_ids)} conformers are found in MolPort.\n")
-        progress += 3/(4*nb_integrator)
-        if progress_output is not None:
-            progress_output.append(progress) 
-
         # Get the prices and print count from MolPort
-        print(f"Collecting Prices for given {len(smiles_list)} IDs from MolPort...")
-        molport_prices=molport_collect_prices(instance, df_molecule_ids)
+        print(f"Collecting Prices for given {len(smiles_list)} SMILES from MolPort...")
+        molport_prices = molport_collect_prices(instance, smiles_list, amount=molport_amount,
+                                                  measure=molport_measure, shipping_country=shipping_country,
+                                                  shipping_method=molport_shipping_method,
+                                                  match_types=molport_match_types,
+                                                  selection_method=molport_selection_method)
         smiles_with_price = molport_prices.loc[molport_prices['Price_USD'].notnull(), 'Input SMILES'].nunique()
         print(f"Total: {len(molport_prices)} prices for {smiles_with_price} molecules are found in MolPort.\n")
-        progress += 1/(4*nb_integrator)
+        progress += 1/nb_integrator
         if progress_output is not None:
-            progress_output.append(progress) 
+            progress_output.append(progress)
         selected_providers.append(("Molport", molport_prices))
 
     if ChemSpace:
         # Get the prices and print count from ChemSpace
         print(f"Collecting Prices for given {len(smiles_list)} SMILES from ChemSpace...")
-        chemspace_prices=chemspace_collect_prices(instance, smiles_list)
+        chemspace_prices=chemspace_collect_prices(instance, smiles_list, ship_to_country=shipping_country)
         unique_smiles_count = chemspace_prices['Input SMILES'].nunique()
         smiles_with_price_cs = len(chemspace_prices[chemspace_prices['Price_USD'].notnull()])
         print(f"Total: {smiles_with_price_cs} prices for {unique_smiles_count} molecules are found in ChemSpace.\n")
@@ -693,15 +575,14 @@ def collect_vendors(instance, smiles_list, progress_output=None, ChemSpace=True,
         print(f"Collecting ID's for given {len(smiles_list)} SMILES from MCule...")
         df_molecule_ids = mcule_get_ids(instance, smiles_list)
         smiles_exists = df_molecule_ids['Input SMILES'].nunique()
-        package_id = build_packages(instance, df_molecule_ids)
         print(f"Total: {smiles_exists} molecules and {len(df_molecule_ids)} conformers are found in MCule.\n")
         progress += 1/(2*nb_integrator)
         if progress_output is not None:
-            progress_output.append(progress) 
+            progress_output.append(progress)
 
         # Get the prices and print count from MCule
         print(f"Collecting Prices for given {len(smiles_list)} IDs from MCule...")
-        mcule_prices = mcule_collect_prices(instance, package_id)
+        mcule_prices = mcule_collect_prices(instance, df_molecule_ids)
         mcule_prices = add_input_smiles_columns(df_molecule_ids, mcule_prices)
         smiles_with_price = mcule_prices.loc[mcule_prices['Price_USD'].notnull(), 'Input SMILES'].nunique()
         print(f"Total: {len(mcule_prices)} prices for {smiles_with_price} molecules are found in MCule.\n")
